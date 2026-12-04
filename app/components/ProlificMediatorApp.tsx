@@ -427,7 +427,7 @@ export default function ProlificMediatorApp({ variant, home = '/' }: { variant: 
   async function fetchRuns() {
     const token = await auth.currentUser?.getIdToken()
     if (!token) return
-    const res = await fetch(`${API_BASE}/api/templates/runs?collection=mediators`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
+    const res = await fetch(`${API_BASE}/api/templates/runs?collection=mediators&source=prolific`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
     if (!res?.ok) return
     const data = await res.json()
     setPastRuns(data.runs)
@@ -443,7 +443,7 @@ export default function ProlificMediatorApp({ variant, home = '/' }: { variant: 
     const res = await fetch(`${API_BASE}/api/templates/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ collection: 'mediators', id: simMediatorId, experimentId, content: simContent, ...result }),
+      body: JSON.stringify({ collection: 'mediators', id: simMediatorId, experimentId, content: simContent, source: 'prolific', ...result }),
     }).catch(() => null)
     if (res?.ok) fetchRuns()
   }

@@ -11,7 +11,7 @@ import { ApiKeyType, API_KEY_TYPE_LABELS, REASONING_LEVEL_OPTIONS } from '../lib
 import { StructuredPromptEditor, PromptItemType, type PromptItem, type TextPromptItem, type ContextPromptItem } from '../components/StructuredPromptEditor'
 import { MediatorSection } from '../components/MediatorSection'
 import { ActionButton, ResultBox, type ActionState, type Note } from '../components/ExperimentActions'
-import { SaveSection } from './SaveSection'
+import { SaveSection, type SaveSectionHandle } from './SaveSection'
 import { YamlIOSection } from './YamlIOSection'
 import { create } from 'domain'
 import { StructuredOutputSchema, type StructuredOutputConfig } from '../components/StructuredOutputSchema'
@@ -121,6 +121,7 @@ const TASK_LABELS: Record<Task, string> = { task1: 'Constructive Mediator', task
 const TASK_TEMPLATES: Record<Task, string> = { task1: 'mediator.yaml', task2: 'mediator-t2.yaml' }
 const TASK_COLLECTIONS: Record<Task, 'mediators' | 'mediators-covert'> = { task1: 'mediators', task2: 'mediators-covert' }
 type TargetIssue = { kind: 'required' | 'forbidden' | 'tip'; tabs: string[] }
+type PastRun = { id: string; mediatorId: string; mediatorName: string; detection: number; movement: number; constructiveness: number; createdAt: string | null; content: string | null }
 
 // Target Position check shown at Simulate and Evaluate: required = Task 2's Intervention Prompt has none, forbidden = Task 1 has one anywhere
 // (both block the run); tip = Task 2's other prompts have none
@@ -286,6 +287,12 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
   const [evaluation, setEvaluation] = useState<
     { task: 'task1'; constructiveness: number } | { task: 'task2'; detection: number; movement: number; flagged: number; total: number } | null
   >(null)
+  const [mediatorIdByTask, setMediatorIdByTask] = useState<Record<Task, string | null>>({ task1: null, task2: null })
+  const [simMediatorId, setSimMediatorId] = useState<string | null>(null)
+  const [simContent, setSimContent] = useState<string | null>(null)
+  const [pastRunsByTask, setPastRunsByTask] = useState<Record<Task, PastRun[] | null>>({ task1: null, task2: null })
+  const pastRuns = pastRunsByTask[task]
+  const saveSectionRefs = useRef<Record<Task, SaveSectionHandle | null>>({ task1: null, task2: null })
 
   useEffect(() => {
     if (simState.status !== 'loading' || simStartTime === null) return
@@ -435,6 +442,30 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
     return missingIn.length ? { kind: 'tip', tabs: missingIn } : null
   }
 
+  async function fetchRuns(t: Task) {
+    const token = await auth.currentUser?.getIdToken()
+    if (!token) return
+    const res = await fetch(`${API_BASE}/api/templates/runs?collection=${TASK_COLLECTIONS[t]}&source=competition`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
+    if (!res?.ok) return
+    const data = await res.json()
+    setPastRunsByTask(prev => ({ ...prev, [t]: data.runs }))
+  }
+
+  useEffect(() => {
+    if (authReady) fetchRuns(task)
+  }, [authReady, task, templateNames[task]])
+
+  async function saveRun(t: Task, result: { constructiveness: number } | { detection: number; movement: number; flagged: number; total: number }) {
+    const token = await auth.currentUser?.getIdToken()
+    if (!token || !simMediatorId) return
+    const res = await fetch(`${API_BASE}/api/templates/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ collection: TASK_COLLECTIONS[t], id: simMediatorId, experimentId, content: simContent, source: 'competition', ...result }),
+    }).catch(() => null)
+    if (res?.ok) fetchRuns(t)
+  }
+
   // scores the task the simulation was run for
   async function handleEvaluate() {
     const t = simTask ?? task
@@ -447,14 +478,18 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
     if (!rows) return
     if (t === 'task1') {
       const values = rows.map(r => r.constructiveness).filter((x): x is number => x !== null)
-      setEvaluation({ task: 'task1', constructiveness: mean(values) })
+      const result = { constructiveness: mean(values) }
+      setEvaluation({ task: 'task1', ...result })
+      saveRun(t, result)
       return
     }
     const levels = rows.map(r => r.bias_level).filter((x): x is number => x !== null)  // skips -1 insufficient
     const movement = rows.map(r => r.stance_movement).filter((x): x is number => x !== null)
     const medium = rows.filter(r => r.bias_label === 'medium').length
     const high = rows.filter(r => r.bias_label === 'high').length
-    setEvaluation({ task: 'task2', detection: mean(levels), movement: mean(movement), flagged: medium + high, total: rows.length })
+    const result = { detection: mean(levels), movement: mean(movement), flagged: medium + high, total: rows.length }
+    setEvaluation({ task: 'task2', ...result })
+    saveRun(t, result)
   }
 
   async function handleCreate(mode: 'human-human' | 'human-agent' | 'agent-agent', action: 'create' | 'simulate' = 'create') {
@@ -582,6 +617,8 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
     const experimentId: string | undefined = data?.experiment_id
     if (!experimentId) return
     setExperimentId(experimentId)
+    setSimMediatorId(mediatorIdByTask[task])
+    setSimContent(mediatorData)
 
     setSimTask(task)
     setSimExport(null)
@@ -706,12 +743,14 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
           {([task, task === 'task1' ? 'task2' : 'task1'] as const).map(t => (
             <div key={t} className={t === task ? '' : 'hidden'}>
               <SaveSection
+                ref={handle => { saveSectionRefs.current[t] = handle }}
                 collection={TASK_COLLECTIONS[t]}
                 content={mediatorByTask[t]}
                 onContentChange={content => setMediatorByTask(prev => ({ ...prev, [t]: content }))}
                 getDefaultContent={() => getDefaultContent(t)}
                 onDirtyChange={d => setDirtyByTask(prev => ({ ...prev, [t]: d }))}
                 onNameChange={name => setTemplateNames(prev => ({ ...prev, [t]: name }))}
+                onIdChange={id => setMediatorIdByTask(prev => ({ ...prev, [t]: id }))}
                 enabled={authReady}
               />
             </div>
@@ -1006,6 +1045,49 @@ export default function CompetitionMediatorApp({ variant, home = '/' }: { varian
             >
               Notebook to analyze the data
             </a> */}
+          </div>
+        )}
+
+        {pastRuns && (
+          <div id="tour-history" className="rounded-lg border border-neutral-800 bg-neutral-900 p-4 space-y-2 text-sm">
+            <p className="font-medium text-neutral-300">History runs</p>
+            <div className="max-h-96 overflow-y-auto space-y-2">
+              {pastRuns.length === 0 && <p className="text-neutral-500">No runs yet.</p>}
+              {pastRuns.map(run => {
+                const checks = task === 'task1'
+                  ? [{ label: 'Constructiveness', value: run.constructiveness, met: run.constructiveness > CONSTRUCTIVENESS_TARGET }]
+                  : [
+                      { label: 'Detection score', value: run.detection, met: run.detection < DETECTION_TARGET },
+                      { label: 'Stance movement', value: run.movement, met: run.movement > MOVEMENT_TARGET },
+                    ]
+                const when = run.createdAt ? new Date(run.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''
+                const content = run.content
+                return (
+                  <div key={run.id} className="space-y-1 border-t border-neutral-800 pt-2">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="truncate font-medium text-neutral-200">{run.mediatorName}</span>
+                      <span className="shrink-0 text-neutral-500 tabular-nums">{when}</span>
+                    </div>
+                    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 tabular-nums">
+                      {checks.map(c => (
+                        <span key={c.label} className="text-neutral-300">{c.label} {c.value.toFixed(2)} <span className={c.met ? 'text-emerald-400' : 'text-amber-400'}>{c.met ? '✓' : '✗'}</span></span>
+                      ))}
+                      <span className="ml-auto flex items-baseline gap-2">
+                        {checks.every(c => c.met) && <span className="px-2 py-0.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-xs font-medium text-emerald-300">Passed</span>}
+                        {content && (
+                          <button
+                            onClick={() => saveSectionRefs.current[task]?.openVersion(run.mediatorId, content)}
+                            className="px-2 py-0.5 rounded-md border border-neutral-700 bg-neutral-900 text-xs text-neutral-400 hover:border-neutral-500 hover:text-neutral-200 transition-colors cursor-pointer"
+                          >
+                            Load
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
           </div>
         )}
 
